@@ -99,6 +99,10 @@ type IBazel struct {
 	// finds different files to watch.
 	queryForNewPaths bool
 
+	info              map[string]string
+	localRepositories map[string]string // Reset at the start of each query
+	bzlmodDisabled    bool
+
 	lifecycleListeners []Lifecycle
 	pendingChanges     []command.Change
 	executionMode      executionMode
@@ -138,6 +142,7 @@ func New(version string) (*IBazel, error) {
 	}
 
 	info, stderrBuffer, _ := i.getInfo()
+	i.info = info
 	for _, l := range i.lifecycleListeners {
 		l.Initialize(&info, stderrBuffer)
 	}
@@ -361,6 +366,7 @@ func (i *IBazel) iteration(commandName string, commandToRun runnableCommand, tar
 
 		// Query for which files to watch.
 		log.Logf("Querying for files to watch...")
+		i.localRepositories = nil
 		oldBuildFiles := i.filesWatched[i.buildFileWatcher]
 		oldSourceFiles := i.filesWatched[i.sourceFileWatcher]
 		queryFailed := false
@@ -603,10 +609,41 @@ func (i *IBazel) getInfo() (map[string]string, *bytes.Buffer, error) {
 	return res, stderrBuffer, nil
 }
 
+func (i *IBazel) cachedInfo() (map[string]string, error) {
+	if _, ok := i.info["output_base"]; !ok {
+		info, _, err := i.getInfo()
+		if err != nil {
+			return nil, err
+		}
+		i.info = info
+	}
+	return i.info, nil
+}
+
+func (i *IBazel) localRepositoryPaths() (map[string]string, error) {
+	if i.localRepositories == nil {
+		localRepositories, err := i.realLocalRepositoryPaths()
+		if err != nil {
+			return nil, err
+		}
+		i.localRepositories = localRepositories
+	}
+	return i.localRepositories, nil
+}
+
 func (i *IBazel) dumpRootRepoMapping() (map[string]string, *bytes.Buffer, error) {
+	if i.bzlmodDisabled {
+		return map[string]string{}, nil, nil
+	}
+
 	b := i.newBazel()
 
 	res, stderr, err := b.DumpRepoMapping("")
+	if errors.Is(err, bazel.ErrBzlmodDisabled) {
+		// Without Bzlmod, apparent and canonical repository names are the same.
+		i.bzlmodDisabled = true
+		return map[string]string{}, nil, nil
+	}
 	if err != nil {
 		log.Errorf("Error dumping Bazel repo mapping: %v", err)
 		return nil, nil, err
@@ -647,7 +684,7 @@ func (i *IBazel) queryForBuildFiles(targets string) ([]string, error) {
 		return nil, err
 	}
 
-	localRepositories, err := i.realLocalRepositoryPaths()
+	localRepositories, err := i.localRepositoryPaths()
 	if err != nil {
 		return nil, err
 	}
@@ -848,7 +885,7 @@ func isEditorTempFile(name string) bool {
 }
 
 func (i *IBazel) labelsToWatch(labels []string) ([]string, error) {
-	localRepositories, err := i.realLocalRepositoryPaths()
+	localRepositories, err := i.localRepositoryPaths()
 	if err != nil {
 		return nil, err
 	}
